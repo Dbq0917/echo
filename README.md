@@ -154,6 +154,51 @@ Hello, World!
 
 More in the [guide](https://echo.labstack.com/guide/quickstart/) and the [cookbook](https://echo.labstack.com/cookbook/hello-world/).
 
+## HTTP/3
+
+HTTP/3 is opt-in and can run next to the existing HTTP/1.1 and HTTP/2 listeners. It uses the same
+`Echo` instance, so routing, middleware order, timeouts, body limits, panic recovery, error
+handling, health checks and metrics are shared instead of being registered twice.
+
+```go
+ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+defer cancel()
+
+sc := echo.StartConfig{
+	Address: ":8443",
+	HTTP3: &echo.HTTP3Config{
+		// Empty Address reuses the TCP host and port for UDP.
+		// Set AltSvcPort when the load balancer exposes a different external UDP port.
+		QUICConfig: &quic.Config{
+			MaxIdleTimeout:  30 * time.Second,
+			KeepAlivePeriod: 10 * time.Second,
+		},
+	},
+}
+if err := sc.StartTLS(ctx, e, "cert.pem", "key.pem"); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	slog.Error("server failed", "error", err)
+}
+```
+
+When HTTP/3 is enabled, TCP responses include `Alt-Svc: h3=":<port>"; ma=2592000`, so clients
+discover the new endpoint and use it on the next connection. Set `HTTP3.DisableAltSvc` to opt out
+or `HTTP3.AltSvc` to provide a complete value. HTTP/3 is disabled when `StartConfig.HTTP3` is nil
+and the TCP serving path is unchanged.
+
+QUIC connection migration is handled by the transport: a client whose network changes can continue
+an established HTTP/3 connection as long as packets reach the same listener. The load balancer must
+therefore:
+
+- forward both TCP and UDP on the advertised port;
+- route packets belonging to one QUIC connection to the same backend, preferably by QUIC Connection
+  ID (or another connection-stable hash), not by a changing client 4-tuple;
+- preserve the client address with pass-through/DSR (or a trusted forwarding header) when
+  `Context.RealIP` is used;
+- keep the existing TCP health-check endpoint, and optionally add a UDP/QUIC liveness check.
+
+Terminating QUIC at the load balancer adds a hop and hides the client address. Prefer passing QUIC
+through to Echo and sharing the same certificate configuration with the TCP TLS listener.
+
 ## Middleware
 
 ### Official

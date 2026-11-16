@@ -16,6 +16,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/quic-go/quic-go/http3"
 )
 
 const (
@@ -26,6 +28,11 @@ const (
 type StartConfig struct {
 	// Address specifies the address where listener will start listening on to serve HTTP(s) requests
 	Address string
+
+	// HTTP3 enables HTTP/3 over QUIC. HTTP/3 uses a UDP listener in addition to the regular TCP listener,
+	// so both protocols can be served by the same Echo instance. HTTP/3 requires TLS: use StartTLS or
+	// provide a configured TLSConfig. When nil, HTTP/3 is disabled and the server behaves exactly as before.
+	HTTP3 *HTTP3Config
 
 	// HideBanner instructs Start* method not to print banner when starting the Server.
 	HideBanner bool
@@ -131,14 +138,47 @@ func (sc StartConfig) start(ctx stdContext.Context, h http.Handler) error {
 		}
 	}
 
+	var http3Server *http3.Server
+	var http3Conn net.PacketConn
+	var http3ConnOwned bool
+	if sc.HTTP3 != nil {
+		var err error
+		http3Server, http3Conn, http3ConnOwned, err = sc.setupHTTP3(ctx, logger, listener, h)
+		if err != nil {
+			_ = listener.Close()
+			return err
+		}
+		if http3ConnOwned {
+			defer http3Conn.Close()
+		}
+	}
+
 	if sc.ListenerAddrFunc != nil {
 		sc.ListenerAddrFunc(listener.Addr())
+	}
+	if sc.HTTP3 != nil && sc.HTTP3.ListenerAddrFunc != nil {
+		sc.HTTP3.ListenerAddrFunc(http3Conn.LocalAddr())
 	}
 
 	if sc.BeforeServeFunc != nil {
 		if err := sc.BeforeServeFunc(&server); err != nil {
-			_ = listener.Close()
+			closeListeners(listener, http3Server, http3Conn, http3ConnOwned)
 			return err
+		}
+	}
+	if sc.HTTP3 != nil {
+		// Keep the HTTP/3 listener on the same handler as TCP, including any handler replacement
+		// performed by BeforeServeFunc. HTTP3.BeforeServeFunc can still customize HTTP/3 alone.
+		http3Server.Handler = server.Handler
+		if sc.HTTP3.BeforeServeFunc != nil {
+			if err := sc.HTTP3.BeforeServeFunc(http3Server); err != nil {
+				closeListeners(listener, http3Server, http3Conn, http3ConnOwned)
+				return err
+			}
+		}
+		// Prefer http3.Server.Port so BeforeServeFunc can set an externally visible UDP port.
+		if http3AltSvc := sc.HTTP3.altSvcHeader(http3Conn, http3Server.Port); http3AltSvc != "" {
+			server.Handler = altSvcHandler{next: server.Handler, value: http3AltSvc}
 		}
 	}
 	if !sc.HideBanner {
@@ -157,14 +197,55 @@ func (sc StartConfig) start(ctx stdContext.Context, h http.Handler) error {
 
 	if sc.GracefulTimeout >= 0 {
 		wg.Go(func() {
-			gracefulShutdown(gCtx, &sc, &server, logger)
+			gracefulShutdown(gCtx, &sc, &server, http3Server, logger)
 		})
+	}
+
+	if http3Server != nil {
+		http3ErrCh := make(chan error, 1)
+		wg.Go(func() {
+			err := http3Server.Serve(http3Conn)
+			if errors.Is(err, http.ErrServerClosed) {
+				err = nil
+			}
+			if err != nil {
+				// A broken QUIC listener must not leave the TCP listener running silently.
+				_ = server.Close()
+			}
+			http3ErrCh <- err
+		})
+
+		serveErr := server.Serve(listener)
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			_ = http3Server.Close()
+			<-http3ErrCh
+			return serveErr
+		}
+		if sc.GracefulTimeout < 0 || ctx.Err() == nil {
+			// The TCP server stopped without a shutdown request (for example it was closed through
+			// BeforeServeFunc). Do not leave the HTTP/3 listener running on its own.
+			_ = http3Server.Close()
+		}
+		if err := <-http3ErrCh; err != nil {
+			return err
+		}
+		return nil
 	}
 
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
+}
+
+func closeListeners(listener net.Listener, http3Server *http3.Server, http3Conn net.PacketConn, http3ConnOwned bool) {
+	_ = listener.Close()
+	if http3Server != nil {
+		_ = http3Server.Close()
+	}
+	if http3ConnOwned {
+		_ = http3Conn.Close()
+	}
 }
 
 func filepathOrContent(fileOrContent any, certFilesystem fs.FS) (content []byte, err error) {
@@ -178,7 +259,7 @@ func filepathOrContent(fileOrContent any, certFilesystem fs.FS) (content []byte,
 	}
 }
 
-func gracefulShutdown(shutdownCtx stdContext.Context, sc *StartConfig, server *http.Server, logger *slog.Logger) {
+func gracefulShutdown(shutdownCtx stdContext.Context, sc *StartConfig, server *http.Server, http3Server *http3.Server, logger *slog.Logger) {
 	<-shutdownCtx.Done() // wait until shutdown context is closed.
 	// note: is server if closed by other means this method is still run but is good as no-op
 
@@ -189,7 +270,34 @@ func gracefulShutdown(shutdownCtx stdContext.Context, sc *StartConfig, server *h
 	waitShutdownCtx, cancel := stdContext.WithTimeout(stdContext.Background(), timeout)
 	defer cancel()
 
-	if err := server.Shutdown(waitShutdownCtx); err != nil {
+	if http3Server == nil {
+		if err := server.Shutdown(waitShutdownCtx); err != nil {
+			// we end up here when listeners are not shut down within given timeout
+			if sc.OnShutdownError != nil {
+				sc.OnShutdownError(err)
+				return
+			}
+			logger.Error("failed to shut down server within given timeout", "error", err)
+		}
+		return
+	}
+
+	var (
+		tcpErr error
+		h3Err  error
+		wg     sync.WaitGroup
+	)
+	wg.Go(func() {
+		tcpErr = server.Shutdown(waitShutdownCtx)
+	})
+	if http3Server != nil {
+		wg.Go(func() {
+			h3Err = http3Server.Shutdown(waitShutdownCtx)
+		})
+	}
+	wg.Wait()
+
+	if err := errors.Join(tcpErr, h3Err); err != nil {
 		// we end up here when listeners are not shut down within given timeout
 		if sc.OnShutdownError != nil {
 			sc.OnShutdownError(err)
