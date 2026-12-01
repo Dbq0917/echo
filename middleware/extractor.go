@@ -5,6 +5,7 @@ package middleware
 
 import (
 	"fmt"
+	"mime"
 	"net/textproto"
 	"strings"
 
@@ -237,10 +238,16 @@ func valuesFromForm(name string, limit uint) ValuesExtractor {
 		limit = 1
 	}
 	return func(c *echo.Context) ([]string, ExtractorSource, error) {
-		if c.Request().Form == nil {
+		req := c.Request()
+		if req.Form == nil {
+			mediaType, params, err := mime.ParseMediaType(req.Header.Get(echo.HeaderContentType))
+			if err == nil && mediaType == echo.MIMEMultipartForm && params["boundary"] != "" {
+				values, formErr := valuesFromMultipartForm(c, name, limit)
+				return values, ExtractorSourceForm, formErr
+			}
 			_, _ = c.MultipartForm() // we want to trigger c.request.ParseMultipartForm(c.formParseMaxMemory)
 		}
-		values := c.Request().Form[name]
+		values := req.Form[name]
 		if len(values) == 0 {
 			return nil, ExtractorSourceForm, errFormExtractorValueMissing
 		}

@@ -4,7 +4,11 @@
 package middleware
 
 import (
+	"bytes"
 	"cmp"
+	"crypto/sha256"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,6 +18,53 @@ import (
 	"github.com/labstack/echo/v5"
 	"github.com/stretchr/testify/assert"
 )
+
+func TestCSRFFormTokenPreservesMultipartBody(t *testing.T) {
+	const token = "token"
+	upload := bytes.Repeat([]byte{0x5a}, 4096)
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	file, err := writer.CreateFormFile("upload", "payload.bin")
+	assert.NoError(t, err)
+	_, err = file.Write(upload)
+	assert.NoError(t, err)
+	assert.NoError(t, writer.WriteField("csrf", token))
+	assert.NoError(t, writer.Close())
+	original := append([]byte(nil), body.Bytes()...)
+
+	e := echo.New()
+	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(original))
+	req.Header.Set(echo.HeaderContentType, writer.FormDataContentType())
+	req.AddCookie(&http.Cookie{Name: "_csrf", Value: token})
+	rec := httptest.NewRecorder()
+	c := e.NewContext(req, rec)
+
+	csrf := CSRFWithConfig(CSRFConfig{TokenLookup: "form:csrf"})
+	h := csrf(func(c *echo.Context) error {
+		var read bytes.Buffer
+		buf := make([]byte, 128)
+		for {
+			n, readErr := c.Request().Body.Read(buf)
+			if n > 0 {
+				_, _ = read.Write(buf[:n])
+			}
+			if readErr == io.EOF {
+				break
+			}
+			if !assert.NoError(t, readErr) {
+				break
+			}
+		}
+
+		assert.Equal(t, len(original), read.Len())
+		assert.True(t, bytes.Contains(read.Bytes(), upload))
+		assert.Equal(t, sha256.Sum256(original), sha256.Sum256(read.Bytes()))
+		return c.NoContent(http.StatusNoContent)
+	})
+
+	assert.NoError(t, h(c))
+}
 
 func TestCSRF_tokenExtractors(t *testing.T) {
 	var testCases = []struct {
