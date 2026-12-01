@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -98,11 +99,26 @@ func BindBody(c *Context, target any) (err error) {
 			return ErrBadRequest.Wrap(err)
 		}
 	case MIMEMultipartForm:
-		params, err := c.MultipartForm()
+		form, err := c.MultipartForm()
 		if err != nil {
 			return wrapBindBodyError(err)
 		}
-		if err = bindData(target, params.Value, "form", params.File); err != nil {
+		// ParseMultipartForm merges the URL query string and the body fields into req.Form,
+		// but for multipart requests the query values are placed before the body values, while
+		// urlencoded parsing puts body values first. Rebuild the value map with body values first
+		// so body fields win for same-named parameters in both form variants, and query-only
+		// fields are still included. Files stay in MultipartForm.File.
+		params := make(url.Values, len(req.Form))
+		for key, values := range form.Value {
+			params[key] = append(params[key], values...)
+		}
+		for key, values := range req.Form {
+			if _, inBody := form.Value[key]; inBody {
+				continue
+			}
+			params[key] = append(params[key], values...)
+		}
+		if err = bindData(target, params, "form", form.File); err != nil {
 			return ErrBadRequest.Wrap(err)
 		}
 	default:
@@ -154,14 +170,19 @@ func bindPathAndQuery(c *Context, target any) error {
 	if err := BindPathValues(c, target); err != nil {
 		return err
 	}
-	// Only bind query parameters for GET/DELETE/HEAD/QUERY to avoid unexpected behavior with destination struct binding from body.
-	// For example a request URL `&id=1&lang=en` with body `{"id":100,"lang":"de"}` would lead to precedence issues.
-	// The HTTP method check restores pre-v4.1.11 behavior to avoid these problems (see issue #1670)
-	method := c.Request().Method
-	if method == http.MethodGet || method == http.MethodDelete || method == http.MethodHead || method == QUERY {
-		return BindQueryParams(c, target)
+	// Form bodies are bound once in BindBody: the standard library form parser merges the
+	// URL query string and the body into Request.Form (body values first, so body fields
+	// take precedence over same-named query values). Binding query params here as well would
+	// bind `form` tagged fields twice and could let the query value win, so skip that path.
+	if c.Request().ContentLength != 0 {
+		switch bindBodyMediaType(c.Request()) {
+		case MIMEApplicationForm, MIMEMultipartForm:
+			return nil
+		}
 	}
-	return nil
+	// Query parameters apply to every HTTP method. JSON/XML bodies are bound afterwards in
+	// BindBody, so a field present both in the query and in the body ends up with the body value.
+	return BindQueryParams(c, target)
 }
 
 // bindFieldMeta is the cached, type-level reflection metadata for a single struct field. Reading struct

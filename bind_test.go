@@ -875,14 +875,14 @@ func TestDefaultBinder_BindToStructFromMixedSources(t *testing.T) {
 			givenMethod:  http.MethodPost,
 			givenURL:     "/api/real_node/endpoint?node=xxx",
 			givenContent: strings.NewReader(`{"id": 1}`),
-			expect:       &Opts{ID: 1, Node: "node_from_path"}, // query params are not used, node is filled from path
+			expect:       &Opts{ID: 1, Node: "xxx"}, // query overwrites previous path value
 		},
 		{
 			name:         "ok, PUT bind to struct with: path param + query param + body",
 			givenMethod:  http.MethodPut,
 			givenURL:     "/api/real_node/endpoint?node=xxx",
 			givenContent: strings.NewReader(`{"id": 1}`),
-			expect:       &Opts{ID: 1, Node: "node_from_path"}, // query params are not used
+			expect:       &Opts{ID: 1, Node: "xxx"}, // query overwrites previous path value
 		},
 		{
 			name:         "ok, GET bind to struct with: path param + query param + body",
@@ -927,11 +927,18 @@ func TestDefaultBinder_BindToStructFromMixedSources(t *testing.T) {
 			expect:       &Opts{ID: 1, Node: "zzz"}, // field value from content has higher priority
 		},
 		{
+			name:         "ok, POST binds query params even when the body omits them",
+			givenMethod:  http.MethodPost,
+			givenURL:     "/api/real_node/endpoint?node=xxx&id=7",
+			givenContent: strings.NewReader(`{"id": 1}`),
+			expect:       &Opts{ID: 1, Node: "xxx"}, // query fills node, body keeps priority for id
+		},
+		{
 			name:         "nok, POST body bind failure",
 			givenMethod:  http.MethodPost,
 			givenURL:     "/api/real_node/endpoint?node=xxx",
 			givenContent: strings.NewReader(`{`),
-			expect:       &Opts{ID: 0, Node: "node_from_path"}, // query binding has already modified bind target
+			expect:       &Opts{ID: 0, Node: "xxx"}, // query binding has already modified bind target
 			expectError:  "code=400, message=Bad Request, err=unexpected end of JSON input",
 		},
 		{
@@ -1025,6 +1032,72 @@ func TestDefaultBinder_BindToStructFromMixedSources(t *testing.T) {
 			assert.Equal(t, tc.expect, bindTarget)
 		})
 	}
+}
+
+func TestDefaultBinder_BindPOSTWithQueryParams(t *testing.T) {
+	// query parameters in the URL must be bound for POST requests too, while the request body
+	// still takes precedence for same-named fields and form bodies must not be bound twice
+	type Params struct {
+		Page int    `query:"page" form:"page" json:"page"`
+		Size int    `query:"size" form:"size" json:"size"`
+		Node string `query:"node" form:"node" json:"node"`
+	}
+
+	t.Run("query params are bound on POST with JSON body", func(t *testing.T) {
+		e := New()
+		req := httptest.NewRequest(http.MethodPost, "/items?page=2&size=20", strings.NewReader(`{"size":50}`))
+		req.Header.Set(HeaderContentType, MIMEApplicationJSON)
+		c := e.NewContext(req, httptest.NewRecorder())
+
+		var params Params
+		err := new(DefaultBinder).Bind(c, &params)
+
+		assert.NoError(t, err)
+		assert.Equal(t, Params{Page: 2, Size: 50}, params) // page comes from query, body wins for size
+	})
+
+	t.Run("POST without body still binds query params", func(t *testing.T) {
+		e := New()
+		req := httptest.NewRequest(http.MethodPost, "/items?page=2", nil)
+		c := e.NewContext(req, httptest.NewRecorder())
+
+		var params Params
+		err := new(DefaultBinder).Bind(c, &params)
+
+		assert.NoError(t, err)
+		assert.Equal(t, Params{Page: 2}, params)
+	})
+
+	t.Run("urlencoded form body overrides same-named query params without double binding", func(t *testing.T) {
+		e := New()
+		req := httptest.NewRequest(http.MethodPost, "/items?page=2&node=from-query", strings.NewReader("page=9&size=10"))
+		req.Header.Set(HeaderContentType, MIMEApplicationForm)
+		c := e.NewContext(req, httptest.NewRecorder())
+
+		var params Params
+		err := new(DefaultBinder).Bind(c, &params)
+
+		assert.NoError(t, err)
+		assert.Equal(t, Params{Page: 9, Size: 10, Node: "from-query"}, params) // body wins for page, query-only field still binds
+	})
+
+	t.Run("multipart form body overrides same-named query params without double binding", func(t *testing.T) {
+		e := New()
+		body := new(bytes.Buffer)
+		writer := multipart.NewWriter(body)
+		assert.NoError(t, writer.WriteField("page", "9"))
+		assert.NoError(t, writer.Close())
+
+		req := httptest.NewRequest(http.MethodPost, "/items?page=2&size=20", body)
+		req.Header.Set(HeaderContentType, MIMEMultipartForm+"; boundary="+writer.Boundary())
+		c := e.NewContext(req, httptest.NewRecorder())
+
+		var params Params
+		err := new(DefaultBinder).Bind(c, &params)
+
+		assert.NoError(t, err)
+		assert.Equal(t, Params{Page: 9, Size: 20}, params) // body wins for page, size comes from query via merged form
+	})
 }
 
 func TestDefaultBinder_BindBody(t *testing.T) {
