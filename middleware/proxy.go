@@ -5,6 +5,7 @@ package middleware
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -34,6 +35,8 @@ type ProxyConfig struct {
 
 	// RetryCount defines the number of times a failed proxied request should be retried
 	// using the next available ProxyTarget. Defaults to 0, meaning requests are never retried.
+	// Requests are only retried before any response data has been written to the client.
+	// When enabled, the request body is buffered so every attempt can replay it.
 	RetryCount int
 
 	// RetryFilter defines a function used to determine if a failed request to a
@@ -311,6 +314,22 @@ func (config ProxyConfig) ToMiddleware() (echo.MiddlewareFunc, error) {
 			// Do not forward an unvalidated parallel source of client identity and scheme.
 			req.Header.Del("Forwarded")
 
+			// Retries need a fresh request body for every target. Incoming server
+			// requests do not have GetBody set, so buffer the body once before the
+			// first attempt and restore it with its original Content-Length.
+			var replayBody []byte
+			bodyLength := req.ContentLength
+			if config.RetryCount > 0 && req.Body != nil && req.Body != http.NoBody {
+				replayBody, err = io.ReadAll(req.Body)
+				_ = req.Body.Close()
+				if err != nil {
+					if proxyIsClientCanceled(req, err) {
+						return config.ErrorHandler(c, echo.NewHTTPError(StatusCodeContextCanceled, "client closed connection").Wrap(err))
+					}
+					return config.ErrorHandler(c, err)
+				}
+			}
+
 			retries := config.RetryCount
 			for {
 				tgt, err := config.Balancer.Next(c)
@@ -333,6 +352,13 @@ func (config ProxyConfig) ToMiddleware() (echo.MiddlewareFunc, error) {
 				// This is needed for ProxyConfig.ModifyResponse and/or ProxyConfig.Transport to be able to process the Request
 				// that Balancer may have replaced with c.SetRequest.
 				req = c.Request()
+				if replayBody != nil {
+					req.Body = io.NopCloser(bytes.NewReader(replayBody))
+					req.GetBody = func() (io.ReadCloser, error) {
+						return io.NopCloser(bytes.NewReader(replayBody)), nil
+					}
+					req.ContentLength = bodyLength
+				}
 
 				// ReverseProxy validates upgrades and closes both sides when a tunnel ends.
 				proxyHTTP(c, tgt, config, clientIP, scheme).ServeHTTP(res, req)
@@ -340,6 +366,20 @@ func (config ProxyConfig) ToMiddleware() (echo.MiddlewareFunc, error) {
 				err, hasError := c.Get("_error").(error)
 				if !hasError {
 					return nil
+				}
+
+				// Once any part of the response has been sent, changing targets
+				// would append another target's response to the first one. Abort
+				// the attempt (ReverseProxy uses ErrAbortHandler for body copy
+				// failures) instead of retrying.
+				if proxyResponseCommitted(res) {
+					return nil
+				}
+
+				// A client disconnect is not an upstream failure and must not
+				// consume a retry or be sent to another target.
+				if proxyIsClientCanceled(req, err) {
+					return config.ErrorHandler(c, err)
 				}
 
 				retry := retries > 0 && config.RetryFilter(c, err)
@@ -359,6 +399,18 @@ func (config ProxyConfig) ToMiddleware() (echo.MiddlewareFunc, error) {
 // various well-known HTTP clients and server implement this HTTP code we use
 // 499 too instead of the more problematic 5xx, which does not allow to detect this situation
 const StatusCodeContextCanceled = 499
+
+func proxyIsClientCanceled(req *http.Request, err error) bool {
+	if req != nil && req.Context().Err() != nil {
+		return true
+	}
+	return errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "operation was canceled")
+}
+
+func proxyResponseCommitted(rw http.ResponseWriter) bool {
+	res, err := echo.UnwrapResponse(rw)
+	return err == nil && res.Committed
+}
 
 func proxyHTTP(c *echo.Context, tgt *ProxyTarget, config ProxyConfig, clientIP, scheme string) http.Handler {
 	// The HTTP transport also handles WebSocket upgrades. Normalize WebSocket

@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -811,6 +812,126 @@ func TestProxyRetries(t *testing.T) {
 			}
 		})
 	}
+}
+
+type proxyRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f proxyRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestProxyRetriesReplayRequestBody(t *testing.T) {
+	const payload = "body"
+
+	target, err := url.Parse("http://upstream.invalid")
+	require.NoError(t, err)
+
+	var bodies []string
+	var lengths []int64
+	attempts := 0
+	transport := proxyRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		attempts++
+		body, readErr := io.ReadAll(r.Body)
+		require.NoError(t, readErr)
+		bodies = append(bodies, string(body))
+		lengths = append(lengths, r.ContentLength)
+		if attempts == 1 {
+			return nil, errors.New("upstream unavailable")
+		}
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        make(http.Header),
+			Body:          io.NopCloser(strings.NewReader("ok")),
+			ContentLength: 2,
+			Request:       r,
+		}, nil
+	})
+
+	e := echo.New()
+	e.Use(ProxyWithConfig(ProxyConfig{
+		Balancer:   NewRoundRobinBalancer([]*ProxyTarget{{URL: target}, {URL: target}}),
+		RetryCount: 1,
+		Transport:  transport,
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(payload))
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "ok", rec.Body.String())
+	require.Equal(t, 2, attempts)
+	require.Equal(t, []string{payload, payload}, bodies)
+	require.Equal(t, []int64{int64(len(payload)), int64(len(payload))}, lengths)
+}
+
+func TestProxyRetriesDoNotRetryAfterResponseCommitted(t *testing.T) {
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		require.NoError(t, err)
+		defer conn.Close()
+		_, err = fmt.Fprint(rw, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc")
+		require.NoError(t, err)
+		require.NoError(t, rw.Flush())
+	}))
+	defer first.Close()
+	firstTarget, err := url.Parse(first.URL)
+	require.NoError(t, err)
+
+	var secondAttempts atomic.Int32
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secondAttempts.Add(1)
+		_, _ = io.WriteString(w, "wxyz")
+	}))
+	defer second.Close()
+	secondTarget, err := url.Parse(second.URL)
+	require.NoError(t, err)
+
+	e := echo.New()
+	e.Use(ProxyWithConfig(ProxyConfig{
+		Balancer:   NewRoundRobinBalancer([]*ProxyTarget{{URL: firstTarget}, {URL: secondTarget}}),
+		RetryCount: 1,
+	}))
+	proxyServer := httptest.NewServer(e)
+	defer proxyServer.Close()
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	res, err := client.Get(proxyServer.URL)
+	if err != nil {
+		require.ErrorContains(t, err, "EOF")
+	} else {
+		body, readErr := io.ReadAll(res.Body)
+		require.NoError(t, res.Body.Close())
+		require.Error(t, readErr)
+		require.Equal(t, "abc", string(body))
+	}
+	require.Zero(t, secondAttempts.Load(), "second target must not append to a committed response")
+}
+
+func TestProxyRetriesDoNotRetryClientCancellation(t *testing.T) {
+	target, err := url.Parse("http://upstream.invalid")
+	require.NoError(t, err)
+
+	attempts := 0
+	e := echo.New()
+	e.Use(ProxyWithConfig(ProxyConfig{
+		Balancer:   NewRoundRobinBalancer([]*ProxyTarget{{URL: target}, {URL: target}}),
+		RetryCount: 1,
+		RetryFilter: func(*echo.Context, error) bool {
+			return true
+		},
+		Transport: proxyRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			attempts++
+			return nil, context.Canceled
+		}),
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	require.Equal(t, StatusCodeContextCanceled, rec.Code)
+	require.Equal(t, 1, attempts)
 }
 
 func TestProxyRetryWithBackendTimeout(t *testing.T) {
