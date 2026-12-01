@@ -180,10 +180,13 @@ func TestBodyDump_ReadError(t *testing.T) {
 	rec := httptest.NewRecorder()
 	c := e.NewContext(req, rec)
 
+	handlerReached := false
 	h := func(c *echo.Context) error {
-		// This handler should not be reached if body read fails
-		body, _ := io.ReadAll(c.Request().Body)
-		return c.String(http.StatusOK, string(body))
+		// The dump layer must not consume the body itself; the read failure
+		// surfaces when the handler reads the untouched request body.
+		handlerReached = true
+		_, readErr := io.ReadAll(c.Request().Body)
+		return readErr
 	}
 
 	requestBodyReceived := ""
@@ -197,8 +200,10 @@ func TestBodyDump_ReadError(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "connection reset")
 
-	// Verify handler was not executed (callback wouldn't have received data)
-	assert.Empty(t, requestBodyReceived)
+	// The body is only mirrored, never drained, so the handler still runs and
+	// the dump callback keeps the partial bytes read before the failure.
+	assert.True(t, handlerReached)
+	assert.Equal(t, "partial data", requestBodyReceived)
 }
 
 // failingReadCloser is a helper type for testing read errors
@@ -628,6 +633,100 @@ type bodyDumpTrackingReadCloser struct {
 func (r *bodyDumpTrackingReadCloser) Close() error {
 	r.closed = true
 	return nil
+}
+
+func TestBodyDump_ChunkedBodyLimit(t *testing.T) {
+	t.Run("oversized chunked body rejected before handler", func(t *testing.T) {
+		e := echo.New()
+		// Logging sits in front of the 1MB gate; the default dump cap is 5MB.
+		var dumpedLen int
+		e.Use(
+			BodyDump(func(_ *echo.Context, reqBody, _ []byte, _ error) {
+				dumpedLen = len(reqBody)
+			}),
+			BodyLimit(1*MB),
+		)
+		e.POST("/", func(c *echo.Context) error {
+			_, err := io.ReadAll(c.Request().Body)
+			return err
+		})
+
+		// A 6MB chunked body has no Content-Length, so the pre-check cannot
+		// catch it; rejection must happen while the bytes stream through.
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(strings.Repeat("Z", 6*1024*1024)))
+		req.ContentLength = -1
+		req.TransferEncoding = []string{"chunked"}
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+		// The gate rejects on the spot instead of letting the dump drain the
+		// first 5MB, so only the limit-sized window (plus the one probe byte
+		// the limiter reads to detect the overflow) is mirrored, never the
+		// whole 6MB body.
+		assert.LessOrEqual(t, int64(dumpedLen), 1*MB+1)
+		assert.Greater(t, dumpedLen, 0)
+	})
+
+	t.Run("oversized chunked body over real HTTP connection", func(t *testing.T) {
+		e := echo.New()
+		var dumpedLen int
+		e.Use(
+			BodyDump(func(_ *echo.Context, reqBody, _ []byte, _ error) {
+				dumpedLen = len(reqBody)
+			}),
+			BodyLimit(1*MB),
+		)
+		e.POST("/", func(c *echo.Context) error {
+			_, err := io.Copy(io.Discard, c.Request().Body)
+			return err
+		})
+
+		server := httptest.NewServer(e)
+		defer server.Close()
+
+		req, err := http.NewRequest(http.MethodPost, server.URL, io.NopCloser(strings.NewReader(strings.Repeat("Z", 6*1024*1024))))
+		assert.NoError(t, err)
+		req.TransferEncoding = []string{"chunked"}
+
+		response, err := server.Client().Do(req)
+		assert.NoError(t, err)
+		defer response.Body.Close()
+		assert.Equal(t, http.StatusRequestEntityTooLarge, response.StatusCode)
+		assert.LessOrEqual(t, int64(dumpedLen), 1*MB+1)
+	})
+
+	t.Run("small chunked body is fully dumped and delivered", func(t *testing.T) {
+		e := echo.New()
+		payload := strings.Repeat("K", 1024)
+		var dumped string
+		accepted := false
+		e.Use(
+			BodyDump(func(_ *echo.Context, reqBody, _ []byte, _ error) {
+				dumped = string(reqBody)
+			}),
+			BodyLimit(1*MB),
+		)
+		e.POST("/", func(c *echo.Context) error {
+			accepted = true
+			body, err := io.ReadAll(c.Request().Body)
+			if err != nil {
+				return err
+			}
+			return c.String(http.StatusOK, string(body))
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(payload))
+		req.ContentLength = -1
+		req.TransferEncoding = []string{"chunked"}
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.True(t, accepted)
+		assert.Equal(t, payload, dumped, "small bodies must still be logged in full")
+		assert.Equal(t, payload, rec.Body.String(), "the handler must receive the untouched body")
+	})
 }
 
 func TestBodyDump_RestoreResponse(t *testing.T) {

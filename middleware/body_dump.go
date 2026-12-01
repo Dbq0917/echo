@@ -95,22 +95,17 @@ func (config BodyDumpConfig) ToMiddleware() (echo.MiddlewareFunc, error) {
 			reqBuf.Reset()
 			defer bodyDumpBufferPool.Put(reqBuf)
 
-			var bodyReader io.Reader = c.Request().Body
-			if config.MaxRequestBytes > 0 {
-				bodyReader = io.LimitReader(c.Request().Body, config.MaxRequestBytes)
-			}
-			_, readErr := io.Copy(reqBuf, bodyReader)
-			if readErr != nil && readErr != io.EOF {
-				return readErr
-			}
-			reqBody := make([]byte, reqBuf.Len())
-			copy(reqBody, reqBuf.Bytes())
-			c.Request().Body = struct {
-				io.Reader
-				io.Closer
-			}{
-				Reader: io.MultiReader(bytes.NewReader(reqBody), c.Request().Body),
-				Closer: c.Request().Body,
+			// Mirror the body into the dump buffer while it is consumed
+			// downstream instead of draining it up front. Draining here
+			// would pull bytes past later middleware (e.g. BodyLimit), so
+			// their accounting would only see the remaining tail, and an
+			// oversized body would be buffered in memory before it could
+			// be rejected. The dump keeps only a copy and never removes
+			// data from the request body.
+			c.Request().Body = &bodyDumpRequestReader{
+				reader:  c.Request().Body,
+				dumpBuf: reqBuf,
+				limit:   config.MaxRequestBytes,
 			}
 
 			// response part
@@ -138,12 +133,45 @@ func (config BodyDumpConfig) ToMiddleware() (echo.MiddlewareFunc, error) {
 
 			err := next(c)
 
+			// Snapshot before the pooled buffer is returned.
+			reqBody := make([]byte, reqBuf.Len())
+			copy(reqBody, reqBuf.Bytes())
+
 			// Callback
 			config.Handler(c, reqBody, resBuf.Bytes(), err)
 
 			return err
 		}
 	}, nil
+}
+
+// bodyDumpRequestReader mirrors request body bytes into dumpBuf while leaving
+// the whole body available for later middleware and the handler. Bytes are
+// counted in the order they actually leave the request, so an outer limiter
+// sees every byte, including the ones mirrored here. A negative limit disables
+// the dump cap.
+type bodyDumpRequestReader struct {
+	reader  io.ReadCloser
+	dumpBuf *bytes.Buffer
+	dumped  int64
+	limit   int64
+}
+
+func (r *bodyDumpRequestReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if n > 0 && (r.limit < 0 || r.dumped < r.limit) {
+		toDump := int64(n)
+		if r.limit >= 0 {
+			toDump = min(toDump, r.limit-r.dumped)
+		}
+		r.dumpBuf.Write(p[:toDump])
+		r.dumped += toDump
+	}
+	return n, err
+}
+
+func (r *bodyDumpRequestReader) Close() error {
+	return r.reader.Close()
 }
 
 func (w *bodyDumpResponseWriter) WriteHeader(code int) {
